@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.3.1
+
+- Security: the treat API now listens on 127.0.0.1 only (new
+  `listen_on_network` option to open it to your network). The generated API
+  token is printed only when it's first made (new `show_api_token` option);
+  a short custom token gets a warning; the email address is masked in the
+  log; the state file is owner-only from the moment it's written.
+- A treat that went out is always counted and reported, even if its photos
+  or the count can't be saved.
+- A multi-treat request that fails part way reports the treats that did go
+  out.
+- If Furbo is unreachable when the daily session needs renewing, the bridge
+  keeps retrying in the background.
+
 ## 0.3.0
 
 - Photos can be taken at any of up to 5 moments after a toss (the

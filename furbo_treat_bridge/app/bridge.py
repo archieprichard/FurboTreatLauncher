@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 import datetime as dt
 import json
 import logging
+import os
 from pathlib import Path
 import threading
 import time
@@ -127,10 +128,20 @@ class StateStore:
                 self.data.pop(key, None)
             else:
                 self.data[key] = value
+        # Holds the Furbo session: created owner-only from the first byte,
+        # rather than written with default permissions and tightened after.
         tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self.data, indent=2))
-        tmp.chmod(0o600)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as handle:
+            handle.write(json.dumps(self.data, indent=2))
+        os.chmod(tmp, 0o600)  # in case the file already existed with other permissions
         tmp.replace(self.path)
+
+
+def _mask_email(email: str) -> str:
+    """j***@example.com: enough to recognise in a log, without the full address."""
+    user, at, domain = email.partition("@")
+    return f"{user[:1]}***{at}{domain}" if at else "***"
 
 
 def _today() -> str:
@@ -226,8 +237,20 @@ class Bridge:
             _LOGGER.info("Still waiting for the verification code Furbo emailed")
             return
         await self.sign_in()
-        if self.login_state == ERROR and self._retryable_failure:
-            self._retry_task = asyncio.create_task(self._retry_sign_in())
+
+    def _schedule_retry(self) -> None:
+        """Keep retrying in the background after a temporary failure, at any time.
+
+        Without this, a failure after startup (Furbo briefly down when the
+        daily session expired) would wait for the next treat to try again,
+        and Home Assistant would show the buttons as unavailable meanwhile.
+        """
+        if self._retry_task and not self._retry_task.done():
+            return
+        try:
+            self._retry_task = asyncio.get_running_loop().create_task(self._retry_sign_in())
+        except RuntimeError:  # no running loop (only in tests that call _fail directly)
+            self._retry_task = None
 
     async def _retry_sign_in(self) -> None:
         """Keep trying while Furbo is unreachable (e.g. the network was not up at boot)."""
@@ -269,7 +292,7 @@ class Bridge:
                 return self._fail(f"Furbo would not send a verification code: {err}")
             self.store.update(pending_candidate=candidate, cognito_token=None)
             self.login_state = CODE_REQUIRED
-            _LOGGER.info("Furbo emailed a verification code to %s", opts.email)
+            _LOGGER.info("Furbo emailed a verification code to %s", _mask_email(opts.email))
             return self.login_state
         except FurboLoginError:
             return self._fail("Furbo refused the email or password in the add-on configuration.")
@@ -327,6 +350,8 @@ class Bridge:
         self.login_state, self.login_error = ERROR, message
         self._retryable_failure = retryable
         _LOGGER.error(message)
+        if retryable:
+            self._schedule_retry()
         return self.login_state
 
     async def _ensure_signed_in(self) -> tuple[str, str]:
@@ -434,46 +459,73 @@ class Bridge:
         async with self._toss_lock:
             camera = self._pick_camera(device_id)
             self._check_limits(camera, count)
-            tosses = []
+            tosses: list[dict[str, Any]] = []
+            burst_error: str | None = None
             for i in range(count):
                 if i:
                     await asyncio.sleep(BURST_SPACING)
+                try:
+                    if photos:
+                        outcome: TossOutcome = await self._send(
+                            camera, lambda link: link.toss_with_photos(offsets)
+                        )
+                    else:
+                        outcome = TossOutcome(
+                            await self._send(camera, lambda link: link.command("toss")),
+                            time.monotonic(),
+                            time.time(),
+                            {},
+                        )
+                except BridgeError as err:
+                    if not tosses:
+                        raise  # nothing went out: the whole request failed
+                    # Later in a burst: report the treats that did go out.
+                    burst_error = f"Stopped after {len(tosses)} of {count} treats: {err}"
+                    _LOGGER.warning(burst_error)
+                    break
+                # The treat has left. Record it before anything else can fail,
+                # timing the interval from the moment it left, not after photos.
+                camera.last_toss_at = self._clock() - (time.monotonic() - outcome.tossed_at)
+                self._record_treat()
+                entry: dict[str, Any] = {"result": outcome.result, "tossed_at": outcome.tossed_at_epoch}
                 if photos:
-                    outcome: TossOutcome = await self._send(
-                        camera, lambda link: link.toss_with_photos(offsets)
+                    entry["photos"], entry["photo_error"] = await self._encode_photos(
+                        outcome.clips, outcome.photo_error
                     )
-                    entry = {
-                        "result": outcome.result,
-                        "tossed_at": outcome.tossed_at_epoch,
-                        "photos": await self._encode_photos(outcome.clips),
-                        "photo_error": outcome.photo_error,
-                    }
-                    since_toss = time.monotonic() - outcome.tossed_at
-                    if outcome.photo_error:
-                        _LOGGER.warning("Treat photo: %s", outcome.photo_error)
-                else:
-                    result = await self._send(camera, lambda link: link.command("toss"))
-                    entry = {"result": result, "tossed_at": time.time()}
-                    since_toss = 0.0
-                # Only a treat that went out holds off the next request, timed
-                # from the moment it left rather than after the photos.
-                camera.last_toss_at = self._clock() - since_toss
-                self._count_treat()
+                    if entry["photo_error"]:
+                        _LOGGER.warning("Treat photo: %s", entry["photo_error"])
                 tosses.append(entry)
-            return {
+            result = {
                 "camera": camera.record.get("DeviceName"),
                 "results": [t["result"] for t in tosses],
                 "tosses": tosses,
                 "treats_today": self.treats_today(),
             }
+            if burst_error:
+                result["error"] = burst_error
+            return result
 
-    async def _encode_photos(self, clips: dict[float, bytes]) -> list[dict[str, Any]]:
+    def _record_treat(self) -> None:
+        """Count a treat that went out. Never raises: a full disk mustn't fail a toss."""
+        try:
+            self._count_treat()
+        except Exception:
+            _LOGGER.exception("Could not save today's treat count")
+
+    async def _encode_photos(
+        self, clips: dict[float, bytes], error: str | None
+    ) -> tuple[list[dict[str, Any]], str | None]:
+        """JPEGs for the clips. Never raises: the treat they show already went out."""
         out = []
-        for offset, clip in sorted(clips.items()):
-            jpeg = await asyncio.to_thread(photos_mod.last_picture_jpeg, clip)
-            if jpeg:
-                out.append({"offset": offset, "jpeg": base64.b64encode(jpeg).decode()})
-        return out
+        try:
+            for offset, clip in sorted(clips.items()):
+                jpeg = await asyncio.to_thread(photos_mod.last_picture_jpeg, clip)
+                if jpeg:
+                    out.append({"offset": offset, "jpeg": base64.b64encode(jpeg).decode()})
+        except Exception as err:
+            _LOGGER.exception("Could not turn the treat video into photos")
+            error = error or f"could not make the photos: {err}"
+        return out, error
 
     async def treat_sound(self, device_id: str | None = None) -> dict[str, Any]:
         """Play the treat-toss sound without tossing anything."""

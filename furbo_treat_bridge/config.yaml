@@ -3,7 +3,7 @@
 # Holds the Furbo sign-in and the peer-to-peer link to the camera, and exposes
 # a small token-protected HTTP API the Furbo Treat Launcher integration uses.
 name: Furbo Treat Bridge
-version: "0.3.0"
+version: "0.3.1"
 slug: furbo_treat_bridge
 description: >-
   Signs in to Furbo and sends treat commands to your Furbo camera for the
@@ -19,14 +19,14 @@ host_network: true
 init: false
 startup: services
 boot: auto
-ports:
-  8792/tcp: 8792
-ports_description:
-  8792/tcp: Treat API (used by the Furbo Treat Launcher integration)
+# The treat API listens on 127.0.0.1:8792 only, which Home Assistant (also on
+# the host network) reaches directly. No port is published to the network.
 options:
   email: ""
   password: ""
   api_token: ""
+  show_api_token: false
+  listen_on_network: false
   min_interval: 5
   daily_limit: 20
   reset_session: false
@@ -35,8 +35,14 @@ schema:
   email: email?
   password: password?
   # Shared secret for the integration. Leave blank to have one generated and
-  # printed in this add-on's log.
+  # printed in this add-on's log the first time.
   api_token: password?
+  # Turn on, restart, read the log, then turn off again: prints the generated
+  # API token once more.
+  show_api_token: bool
+  # Off: only Home Assistant on this machine can reach the treat API. On: any
+  # device on your network can (with the token, over plain HTTP).
+  listen_on_network: bool
   # Minimum seconds between treat requests, so a looping automation cannot
   # empty the hopper.
   min_interval: int(0,3600)

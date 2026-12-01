@@ -487,3 +487,102 @@ def test_photo_offsets_rejects_bad_values(value):
     with pytest.raises(BridgeError) as err:
         bridge_mod.photo_offsets(value)
     assert err.value.kind == "bad_request"
+
+
+# --- regressions from the Nov 30 bug check ------------------------------------------
+
+
+def test_photo_failure_after_the_toss_still_counts_the_treat(tmp_path, monkeypatch):
+    def broken(clip):
+        raise OSError("No space left on device")
+
+    monkeypatch.setattr(bridge_mod.photos_mod, "last_picture_jpeg", broken)
+    b, _ = make(tmp_path, FakeCloud(), min_interval=0)
+    run(b.sign_in())
+    result = run(b.toss(photos=True))
+    assert result["results"] == ["acknowledged"]
+    assert result["tosses"][0]["photos"] == []
+    assert "No space left" in result["tosses"][0]["photo_error"]
+    assert b.treats_today() == 1
+    b.close()
+
+
+def test_count_save_failure_does_not_fail_the_toss(tmp_path, monkeypatch):
+    b, _ = make(tmp_path, FakeCloud(), min_interval=0)
+    run(b.sign_in())
+
+    def broken_count():
+        raise OSError("read-only file system")
+
+    monkeypatch.setattr(b, "_count_treat", broken_count)
+    assert run(b.toss())["results"] == ["acknowledged"]
+    b.close()
+
+
+def test_burst_reports_the_treats_that_went_out(tmp_path, monkeypatch):
+    monkeypatch.setattr(bridge_mod, "BURST_SPACING", 0)
+    b, _ = make(tmp_path, FakeCloud(), min_interval=0)
+    run(b.sign_in())
+    calls = {"n": 0}
+    original = FakeLink.command
+
+    def flaky(self, name):
+        calls["n"] += 1
+        if calls["n"] >= 3:
+            raise P2PError("camera went away")
+        return original(self, name)
+
+    def failing_open(self):
+        raise P2PError("camera offline")
+
+    monkeypatch.setattr(FakeLink, "command", flaky)
+    run(b.toss())  # opens the link
+    monkeypatch.setattr(FakeLink, "open", failing_open)  # and the reconnect fails too
+    result = run(b.toss(count=3))
+    assert result["results"] == ["acknowledged"]  # 1 of 3 went out
+    assert "Stopped after 1 of 3" in result["error"]
+    assert b.treats_today() == 2
+    b.close()
+
+
+def test_first_treat_of_a_burst_failing_still_fails_the_request(tmp_path, monkeypatch):
+    b, _ = make(tmp_path, FakeCloud(), min_interval=0)
+    run(b.sign_in())
+
+    def failing_open(self):
+        raise P2PError("camera offline")
+
+    monkeypatch.setattr(FakeLink, "open", failing_open)
+    with pytest.raises(BridgeError) as err:
+        run(b.toss(count=3))
+    assert err.value.kind == "camera"
+    assert b.treats_today() == 0
+
+
+def test_furbo_down_later_retries_in_the_background(tmp_path, monkeypatch):
+    sleeps = []
+
+    async def fast_sleep(seconds):
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(bridge_mod.asyncio, "sleep", fast_sleep)
+    cloud = FakeCloud()
+    b, _ = make(tmp_path, cloud)
+
+    async def scenario():
+        await b.sign_in()  # working session
+        cloud.login_errors = [FurboConnectionError("down")]
+        await b.sign_in()  # the daily re-sign-in hits an outage, well after startup
+        assert b.login_state == ERROR
+        await b._retry_task
+        return b.login_state
+
+    assert run(scenario()) == READY
+    assert sleeps == [30.0]
+
+
+def test_state_file_is_owner_only(tmp_path):
+    store = StateStore(tmp_path / "state.json")
+    store.update(cognito_token="secret")
+    assert (tmp_path / "state.json").stat().st_mode & 0o777 == 0o600
+    assert not (tmp_path / "state.tmp").exists()

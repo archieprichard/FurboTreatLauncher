@@ -24,7 +24,7 @@ from bridge import Bridge, BridgeError, photo_offsets
 
 _LOGGER = logging.getLogger(__name__)
 
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 BRIDGE_KEY: web.AppKey[Bridge] = web.AppKey("bridge", Bridge)
 TOKEN_KEY: web.AppKey[str] = web.AppKey("token", str)
 

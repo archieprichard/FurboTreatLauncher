@@ -7,7 +7,6 @@ import json
 import logging
 import os
 from pathlib import Path
-import secrets
 import signal
 
 import aiohttp
@@ -16,6 +15,7 @@ from aiohttp import web
 from bridge import Bridge, Options, StateStore
 from furbo_p2p import shutdown_sdk
 from server import VERSION, build_app
+from tokens import api_token
 
 DATA = Path(os.environ.get("FURBO_DATA", "/data"))
 PORT = int(os.environ.get("FURBO_PORT", "8792"))
@@ -27,22 +27,6 @@ LOG_LEVELS = {
 }
 
 _LOGGER = logging.getLogger("furbo_treat_bridge")
-
-
-def _api_token(configured: str, store: StateStore) -> str:
-    """The configured token, or one generated once and kept."""
-    if configured.strip():
-        return configured.strip()
-    token = store.get("generated_api_token")
-    if not token:
-        token = secrets.token_urlsafe(32)
-        store.update(generated_api_token=token)
-    _LOGGER.warning(
-        "No api_token set in the add-on configuration; using a generated one. "
-        "Enter this in the Home Assistant integration: %s",
-        token,
-    )
-    return token
 
 
 def _log_start_failure(task: asyncio.Task[None]) -> None:
@@ -70,7 +54,8 @@ async def run() -> None:
         min_interval=float(raw.get("min_interval", 5)),
         daily_limit=int(raw.get("daily_limit", 0)),
     )
-    token = _api_token(str(raw.get("api_token") or ""), store)
+    token = api_token(str(raw.get("api_token") or ""), store, show=bool(raw.get("show_api_token")))
+    host = "0.0.0.0" if raw.get("listen_on_network") else "127.0.0.1"
 
     async with aiohttp.ClientSession() as http:
         bridge = Bridge(options, store, http)
@@ -81,8 +66,15 @@ async def run() -> None:
         for sig in (signal.SIGTERM, signal.SIGINT):
             loop.add_signal_handler(sig, stop.set)
 
-        await web.TCPSite(runner, "0.0.0.0", PORT).start()
-        _LOGGER.info("Listening on port %d", PORT)
+        await web.TCPSite(runner, host, PORT).start()
+        if host == "127.0.0.1":
+            _LOGGER.info("Listening on 127.0.0.1:%d (this machine only)", PORT)
+        else:
+            _LOGGER.warning(
+                "Listening on port %d on every network interface: any device on your "
+                "network can reach the treat API with the token.",
+                PORT,
+            )
         # Signing in runs alongside, so a stop request is honoured even mid-sign-in.
         start = asyncio.create_task(bridge.start())
         start.add_done_callback(_log_start_failure)

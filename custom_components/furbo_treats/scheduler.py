@@ -16,6 +16,7 @@ Every toss, from the schedule, a button or an action, goes through
 
 from __future__ import annotations
 
+import bisect
 from collections.abc import Callable
 import dataclasses
 import datetime as dt
@@ -204,6 +205,10 @@ class TreatScheduler:
         """Apply a change from one of the schedule entities."""
         before = self._plan_key()
         self.settings = dataclasses.replace(self.settings, **changes)
+        if not (self.settings.enabled and self.settings.double_enabled):
+            # Schedule or doubles turned off: a double or triple already
+            # queued doesn't go out. (A triple only ever follows a double.)
+            self._cancel_bonuses()
         if self._plan_key() != before:
             if self.problem:
                 _LOGGER.warning("%s treat schedule: %s", self.camera_name, self.problem)
@@ -250,13 +255,17 @@ class TreatScheduler:
             self._unsub_timer = async_track_point_in_time(self.hass, self._fire, self.plan[0])
 
     @callback
+    def _cancel_bonuses(self) -> None:
+        for unsub in self._bonus_timers:
+            unsub()
+        self._bonus_timers.clear()
+
+    @callback
     def async_stop(self) -> None:
         if self._unsub_timer:
             self._unsub_timer()
             self._unsub_timer = None
-        for unsub in self._bonus_timers:
-            unsub()
-        self._bonus_timers.clear()
+        self._cancel_bonuses()
 
     # --- tossing -------------------------------------------------------------
 
@@ -288,7 +297,7 @@ class TreatScheduler:
             # A slot that is itself a retry is never retried again.
             if err.kind in RETRYABLE and due.isoformat() not in self._retried and retry_at <= window_end:
                 self._retried.add(retry_at.isoformat())
-                self.plan.insert(0, retry_at)
+                bisect.insort(self.plan, retry_at)  # keep the day's plan in time order
                 result["retry_at"] = retry_at.isoformat()
         else:
             self._in_flight_since = None
@@ -335,6 +344,8 @@ class TreatScheduler:
 
     async def _fire_bonus(self, shot: int) -> None:
         name = BONUS_NAMES[shot]
+        if not (self.settings.enabled and getattr(self.settings, f"{name}_enabled")):
+            return  # switched off while it was waiting
         now = dt_util.now()
         result: dict[str, Any] = {
             "camera": self.camera_name,
@@ -384,11 +395,21 @@ class ScheduleManager:
 
     async def async_load(self, cameras: list[dict[str, Any]]) -> None:
         stored = await self._store.async_load() or {}
+        if not isinstance(stored, dict):
+            stored = {}
         for camera in cameras:
             camera_id = str(camera["id"])
-            self.schedulers[camera_id] = TreatScheduler(
-                self.hass, self, camera_id, camera.get("name") or camera_id, stored.get(camera_id, {})
-            )
+            name = camera.get("name") or camera_id
+            saved = stored.get(camera_id)
+            try:
+                scheduler = TreatScheduler(
+                    self.hass, self, camera_id, name, saved if isinstance(saved, dict) else {}
+                )
+            except (TypeError, ValueError, AttributeError):
+                # A damaged saved state must not stop the whole integration.
+                _LOGGER.warning("%s: saved schedule was unreadable; starting fresh", name)
+                scheduler = TreatScheduler(self.hass, self, camera_id, name, {})
+            self.schedulers[camera_id] = scheduler
         for scheduler in self.schedulers.values():
             scheduler.async_start()
         self._unsub_midnight = async_track_time_change(self.hass, self._midnight, hour=0, minute=0, second=5)
@@ -424,25 +445,35 @@ class ScheduleManager:
             result = await self.client.toss(camera_id, count, photos=True, photo_offsets=offsets)
         else:
             result = await self.client.toss(camera_id, count, photos=False)
+        # The treats have gone out. Nothing below may raise: a toss reported as
+        # failed would skew the day's count and plan an extra treat.
         urls: list[str] = []
         tossed_at: dt.datetime | None = None
         for toss in result.get("tosses") or []:
+            if not isinstance(toss, dict):
+                continue
             stamp = toss.get("tossed_at")
             if isinstance(stamp, (int, float)):
                 tossed_at = dt_util.as_local(dt_util.utc_from_timestamp(stamp))
             pictures = toss.pop("photos", None)  # base64 JPEGs: too big to pass on
-            if pictures and self.photos is not None:
+            if pictures and isinstance(pictures, list) and self.photos is not None:
                 when = tossed_at or dt_util.now()
                 name = scheduler.camera_name if scheduler else camera_id
-                saved = await self.hass.async_add_executor_job(
-                    self.photos.save, camera_id, name, when, pictures
-                )
+                try:
+                    saved = await self.hass.async_add_executor_job(
+                        self.photos.save, camera_id, name, when, pictures
+                    )
+                except Exception:
+                    _LOGGER.exception("Could not save the treat photos")
+                    saved = []
                 toss["photo_files"] = [p.as_dict() for p in saved]
                 urls.extend(p.url for p in saved)
                 if saved:
                     self.photos.notify(camera_id)
             if toss.get("photo_error"):
                 _LOGGER.warning("Treat photo not taken: %s", toss["photo_error"])
+        if result.get("error"):
+            _LOGGER.warning("%s", result["error"])  # a burst stopped part way
         result["photo_urls"] = urls
         result["tossed_at"] = tossed_at
         return result
