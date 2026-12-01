@@ -61,7 +61,9 @@ a new code, Home Assistant asks you to re-authenticate the integration under
 
 ## What you get
 
-On the camera's device page:
+On the camera's device page. **Toss treat**, **Play treat sound** and **Treat schedule** are under
+**Controls**; everything you set once (counts, window, mode, gaps, bonus launches, photos) is under
+**Configuration**:
 
 | Entity | What it does |
 | --- | --- |
@@ -161,6 +163,17 @@ triggered:
 - **daily_limit** (default 20): the most treats per day. `0` turns it off.
 - **min_interval** (default 5 s): the shortest time between treat requests.
   Keep it at or below the bonus launch delay if you use double or triple launches.
+
+## Security
+
+- The bridge's treat API listens on **127.0.0.1** only, so nothing else on your network can reach it.
+  Turn on `listen_on_network` in the add-on only if you need to; it then accepts the API token over plain HTTP.
+- Every request needs the API token. A generated one is printed in the add-on log only the first time
+  (turn on `show_api_token` and restart to see it again).
+- Your Furbo password stays in the add-on; the log never shows it and masks your email address.
+- Treat photos are stored in Home Assistant's media folder, viewable by any Home Assistant user.
+- The camera link uses ThroughTek's closed-source TUTK library, downloaded when the add-on is built and
+  checked against a fixed SHA-256.
 
 ## Credits
 
